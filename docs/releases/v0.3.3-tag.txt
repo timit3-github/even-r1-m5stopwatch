@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: BSL-1.0
+# Copyright (c) 2026 even-r1-esp32s3 contributors.
+Release v0.3.3: G2 Reconnection
+
+Release date: 2026-12-27
+Project version: 0.3.3
+App compatibility string: 2.9.9.9999
+Source-only distribution. ESP-IDF 5.5.1.
+Restore control after pairing when the remote observes no notification subscription.
+Accept either a connection request or a touch setting from a registered G2.
+Honor explicit unsubscription and disabled gestures.
+Verified G2 control with Even app 2.5.1 on iOS and G2 2.5.12.
+See docs/releases/v0.3.3.md and docs/VALIDATION.md.

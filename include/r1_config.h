@@ -60,9 +60,12 @@
 #define R1_USB_VIN_MAX_MV 6500 /* Reject implausible readings, retaining lock. */
 #define R1_USB_VIN_RELEASE_MS 2000 /* Repeated low readings before release. */
 #define R1_REASSEMBLY_TIMEOUT_MS 5000
-/* Logging-only target checks until command/peer byte order is observed.
+/* Compatibility notifications always require an exact registered target.
  * Set 1 to reject a glasses role on an exact peer-address mismatch. */
 #define R1_STRICT_TARGET_MATCH 0
-/* Old stock has one live phone role and one live glasses role (3 link slots). */
-#define R1_FIRMWARE_VERSION "0.3.2"
+/* Both builds support G2 compatibility. Diagnostics add logging and controls. */
+#ifndef R1_G2_DIAG
+#define R1_G2_DIAG 0
+#endif
+#define R1_FIRMWARE_VERSION "0.3.3"
 #define R1_TX_TIMEOUT_MS 5000

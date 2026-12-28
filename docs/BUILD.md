@@ -51,7 +51,7 @@ idf.py -p /dev/ttyACM0 flash
 
 ## 接続確認
 
-起動時にFIRMWARE_VERSION=0.3.2、POWER_CONFIGのauto_light_sleep=1を確認します。
+起動時にFIRMWARE_VERSION=0.3.3、POWER_CONFIGのauto_light_sleep=1を確認します。
 GATT_LAYOUTに次が出ることを確認します。不一致時は広告を停止します。
 
 | Channel | RX | TX | CCCD |
@@ -60,7 +60,10 @@ GATT_LAYOUTに次が出ることを確認します。不一致時は広告を停
 | 2 | 0x15 | 0x17 | 0x18 |
 
 EvenアプリでR1として登録します。G2の再接続には数分かかる場合があります。
-statusコマンドでrole=glasses、ch1=1の接続があることを確認してください。
+`status` で `role=glasses` と、同じ接続の `G2_ROUTE` 行を確認してください。
+`route=subscribed` はG2が通知を購読している場合、`route=compat` は購読を確認できない登録済みG2へ送信する場合に表示されます。
+どちらも `ready=1` で操作を送信できます。`ch1=0` だけでは異常と判断できません。
+`route=blocked` や `ready=0` の場合は[接続の切り分け](G2_DIAG.md)を参照してください。
 pmコマンドで電源管理状態を確認できます。USB接続中はusb_vinのNO_LIGHT_SLEEPロックが保持されます。
 省電力動作と確認結果は[POWER.md](POWER.md)を参照してください。
 role=phone、ch1=0、ch2=1だけなら、アプリとの接続だけでG2の操作リンクはありません。

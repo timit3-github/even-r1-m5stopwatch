@@ -33,7 +33,7 @@ USB充電器だけの接続でもロックを保持します。USB抜去後は�
 再接続の検出には最大約1秒とI2C処理時間がかかります。標準USB接続監視のロックも有効です。
 PM1の電源・充電設定は書き換えません。閾値と周期はinclude/r1_config.hで変更できます。
 
-## 作者実機の結果
+## 実機での確認結果
 
 環境はM5Stack StopWatch、ESP-IDF 5.5.1、Evenアプリ2.3.2、G2 2.3.2.14です。
 USB未接続のバッテリー駆動で、無操作60秒後のタッチ停止、ボタンによる操作再開、
@@ -64,7 +64,7 @@ Evenアプリの残量表示と、G2ダッシュボードの電池アイコン�
 
 ## 診断
 
-ビルドは[BUILD.md](BUILD.md)を参照してください。起動時にFIRMWARE_VERSION=0.3.2、
+ビルドは[BUILD.md](BUILD.md)を参照してください。起動時にFIRMWARE_VERSION=0.3.3、
 POWER_CONFIGのdfs=40..160MHzとauto_light_sleep=1を確認します。
 statusまたはpmを入力してEnterを押すと、uptime、待機状態、接続・切断数、バッテリー・タッチ・VIN状態を取得できます。
 pmは電源管理ロックと滞在時間も表示します。state=waitingは操作待機で、CPUがその瞬間にLight-sleep中という意味ではありません。

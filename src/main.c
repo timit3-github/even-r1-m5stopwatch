@@ -29,6 +29,7 @@
 #include "host/util/util.h"
 void ble_store_config_init(void);
 #include "r1_config.h"
+#include "r1_ch1.h"
 #include "r1_wire.h"
 #include "r1_legacy.h"
 #include "r1_inputs.h"
@@ -201,7 +202,8 @@ static void board_inputs_init(void) {
 }
 struct console_command { char text[540]; };
 struct link {
- bool used,notify1,notify2,phone,glasses,encrypted,phone_auth_pending;
+ bool used,notify2,phone,glasses,encrypted,phone_auth_pending;
+ struct r1_ch1 ch1;
  bool touch_enabled,initial_state_pending;
  uint8_t peer[6],peer_type,glasses_status;
  uint16_t handle; uint32_t generation;
@@ -209,6 +211,29 @@ struct link {
  struct r1_rx rx;
 };
 static struct link links[3];
+static bool compat_enabled=true;
+static enum r1_ch1_route ch1_route(const struct link *l) {
+ int target=(compat_enabled && !l->ch1.subscribed) ? r1_target_match(targets,l->peer) : -1;
+ return r1_ch1_route(&l->ch1,compat_enabled,l->glasses && !l->phone,l->notify2,target);
+}
+static bool gesture_ready(const struct link *l) {
+ return l->used && l->glasses && l->touch_enabled && source_enabled &&
+        (selected_conn<0 || selected_conn==l->handle) && ch1_route(l)!=R1_CH1_BLOCKED;
+}
+static const char *route_name(enum r1_ch1_route route) {
+ return route==R1_CH1_COMPAT?"compat":route==R1_CH1_SUBSCRIBED?"subscribed":"blocked";
+}
+static void log_route(const struct link *l) {
+ ESP_LOGI(TAG,"G2_ROUTE conn=%u enabled=%d ch1=%d cccd_seen=%d seen88=%d seen85=%d target=%d route=%s ready=%d",
+          l->handle,compat_enabled,l->ch1.subscribed,l->ch1.cccd_seen,l->ch1.pair_seen,l->ch1.touch_seen,
+          r1_target_match(targets,l->peer),route_name(ch1_route(l)),gesture_ready(l));
+}
+#if R1_G2_DIAG
+static void diag_status(void) {
+ ESP_LOGI(TAG,"G2_DIAG firmware=%s enabled=%d",R1_FIRMWARE_VERSION,compat_enabled);
+ for(unsigned i=0;i<3;i++) if(links[i].used && links[i].glasses) log_route(&links[i]);
+}
+#endif
 static uint32_t next_generation;
 struct tx_packet { uint16_t conn,attr; uint32_t generation; uint8_t len,retries,source; bool repeat; int64_t queued_ms; uint8_t bytes[244]; };
 static struct tx_packet tx_queue[32];
@@ -337,7 +362,7 @@ static void glasses_battery(struct link *l) {
  queue_packet(l,tx1_handle,p,sizeof(p));
 }
 static void glasses_state(struct link *l) {
- if(!l->notify1) {l->initial_state_pending=true;return;}
+ if(ch1_route(l)==R1_CH1_BLOCKED) {l->initial_state_pending=true;return;}
  /* Legacy byte 5 is charging boolean, unlike the EUS state enum. */
  const uint8_t wear[5]={0,9,0x8c,0,1};
  if(tx_count>30) {l->initial_state_pending=true;return;}
@@ -356,17 +381,24 @@ static void legacy_dispatch(struct link *l,const uint8_t *p,size_t n) {
  if(match==-2) {ESP_LOGW(TAG,"TARGET_REJECTED conn=%u",l->handle);return;}
 #endif
  if(!assign_role(l,false)) return;
+ bool first_setup=r1_ch1_observe(&l->ch1,plan.action);
  if(plan.action==R1_LEGACY_PAIR_GLASSES) {
   ESP_LOGI(TAG,"G2_PAIR_ROLE_EVENT conn=%u (no synthetic 0x88 reply)",l->handle);
-  glasses_state(l);advertise();return;
+  log_route(l);
+  if(first_setup || l->ch1.subscribed) glasses_state(l);
+  advertise();return;
  }
  if(plan.action==R1_LEGACY_TOUCH_ENABLE) {
   l->touch_enabled=plan.enabled;
   ESP_LOGI(TAG,"G2_TOUCH conn=%u enabled=%d",l->handle,l->touch_enabled);
+  log_route(l);
+  /* Some reconnects start with 0x85. Queue its ACK first, then send
+     battery/wear once from tick, even if targets arrive later. */
+  if(first_setup && !l->ch1.subscribed) l->initial_state_pending=true;
  } else if(plan.action==R1_LEGACY_HOLD_TIME) {
   ESP_LOGI(TAG,"G2_HOLD_TIME wire_be=%u (GPIO threshold remains 700ms)",plan.hold_time_be);
  } else if(plan.action==R1_LEGACY_GLASSES_STATUS) l->glasses_status=plan.glasses_status;
- if(l->notify1) queue_packet(l,tx1_handle,plan.response,plan.response_len);
+ if(ch1_route(l)!=R1_CH1_BLOCKED) queue_packet(l,tx1_handle,plan.response,plan.response_len);
  else ESP_LOGW(TAG,"NO_LEGACY_SUBSCRIPTION conn=%u",l->handle);
  advertise();
 }
@@ -481,7 +513,14 @@ static int gap_event(struct ble_gap_event *event,void *arg) {
   struct link *l=find_link(event->subscribe.conn_handle);
   if(l) {
    if(event->subscribe.attr_handle==tx1_handle) {
-    l->notify1=event->subscribe.cur_notify;
+    /* A late real subscription still deserves the normal initial state. */
+    if(event->subscribe.cur_notify && ch1_route(l)==R1_CH1_COMPAT)
+     l->initial_state_pending=true;
+    r1_ch1_subscription(&l->ch1,event->subscribe.cur_notify);
+#if R1_G2_DIAG
+    ESP_LOGI(TAG,"G2_CCCD conn=%u reason=%u prev=%d cur=%d",l->handle,
+             event->subscribe.reason,event->subscribe.prev_notify,event->subscribe.cur_notify);
+#endif
     /* Stock BAE8 group-A CCCD events assign the glasses role. */
     int match=r1_target_match(targets,l->peer);
     if(!R1_STRICT_TARGET_MATCH || match!=-2) {
@@ -489,10 +528,16 @@ static int gap_event(struct ble_gap_event *event,void *arg) {
     } else ESP_LOGW(TAG,"CCCD_TARGET_REJECTED conn=%u",l->handle);
    }
    if(event->subscribe.attr_handle==tx2_handle) l->notify2=event->subscribe.cur_notify;
-   ESP_LOGI(TAG,"SUBSCRIBE conn=%u ch1=%d ch2=%d",l->handle,l->notify1,l->notify2);
+   ESP_LOGI(TAG,"SUBSCRIBE conn=%u ch1=%d ch2=%d",l->handle,l->ch1.subscribed,l->notify2);
    advertise();
   } return 0;
  }
+#if R1_G2_DIAG
+ case BLE_GAP_EVENT_NOTIFY_TX:
+  if(event->notify_tx.attr_handle==tx1_handle)
+   ESP_LOGI(TAG,"G2_NOTIFY_TX conn=%u status=%d",event->notify_tx.conn_handle,event->notify_tx.status);
+  return 0;
+#endif
  case BLE_GAP_EVENT_ENC_CHANGE: {
   struct ble_gap_conn_desc d;
   if(!ble_gap_conn_find(event->enc_change.conn_handle,&d)) {
@@ -532,9 +577,8 @@ static void touch_event(uint8_t type,uint8_t v0,uint8_t v1) {
   ESP_LOGW(TAG,"TOUCH_WITHIN_100_TICKS G2 may suppress this event");
  last_touch_tick=timestamp;
  unsigned sent=0;
- for(unsigned i=0;i<3;i++) if(links[i].used && links[i].glasses && links[i].notify1 &&
-   (selected_conn<0 || selected_conn==links[i].handle) && source_enabled && links[i].touch_enabled)
- sent+=queue_packet(&links[i],tx1_handle,p,sizeof(p));
+ for(unsigned i=0;i<3;i++) if(gesture_ready(&links[i]))
+  sent+=queue_packet(&links[i],tx1_handle,p,sizeof(p));
  if(sent && (type==0 || type==9)) {
   if(sending_source==R1_SOURCE_G1) g1_hold_queued=true;
   if(sending_source==R1_SOURCE_TOUCH) touch_hold_queued=true;
@@ -701,8 +745,7 @@ static void physical_button_activity(void) {
 }
 static void board_inputs_poll(int64_t current) {
  bool ready=false;
- for(unsigned i=0;i<3;i++) if(links[i].used && links[i].glasses && links[i].notify1 && links[i].touch_enabled && source_enabled &&
-   (selected_conn<0 || selected_conn==links[i].handle)) ready=true;
+ for(unsigned i=0;i<3;i++) if(gesture_ready(&links[i])) ready=true;
  (void)ready;
 #if R1_TOUCH_ENABLED
  bool touch_allowed=ready && touch_user_enabled && !user_idle.waiting;
@@ -852,11 +895,30 @@ static void dump_status(void) {
  for(unsigned i=0;i<3;i++) if(links[i].used) {
   struct link *l=&links[i];
   ESP_LOGI(TAG,"LINK conn=%u role=%s ch1=%d ch2=%d encrypted=%d mtu=%u touch=%d state=%02x target=%d",
-   l->handle,l->phone?"phone":l->glasses?"glasses":"unknown",l->notify1,l->notify2,l->encrypted,ble_att_mtu(l->handle),l->touch_enabled,l->glasses_status,r1_target_match(targets,l->peer));
+   l->handle,l->phone?"phone":l->glasses?"glasses":"unknown",l->ch1.subscribed,l->notify2,l->encrypted,ble_att_mtu(l->handle),l->touch_enabled,l->glasses_status,r1_target_match(targets,l->peer));
+  if(l->glasses) log_route(l);
  }
 }
 static void console_dispatch(const char *text) {
  unsigned type,v0,v1;char trailing;
+#if R1_G2_DIAG
+ if(!strcmp(text,"diag")) {diag_status();return;}
+ if(!strcmp(text,"diag on") || !strcmp(text,"diag off")) {
+  bool enabled=!strcmp(text,"diag on");
+  if(enabled!=compat_enabled) {
+   compat_enabled=enabled;
+   for(unsigned i=0;i<3;i++) {
+    struct link *l=&links[i];
+    if(!l->used || !l->glasses || l->ch1.subscribed || !r1_ch1_setup_seen(&l->ch1)) continue;
+    /* Drop queued compatibility packets even if the operator immediately switches back on. */
+    l->generation=++next_generation;
+    reset_physical_inputs();
+    if(ch1_route(l)==R1_CH1_COMPAT) glasses_state(l);
+   }
+  }
+  diag_status();return;
+ }
+#endif
  if(strlen(text)==1 && strchr("sdhmujr",text[0])) {gesture(text[0]);return;}
  if(!strcmp(text,"menu")) {gesture('m');return;}
  if(!strcmp(text,"status")) {dump_status();return;}
@@ -877,7 +939,7 @@ static void console_dispatch(const char *text) {
   unsigned long conn=strtoul(p,&end,10);if(end==p || !isspace((unsigned char)*end) || conn>UINT16_MAX) goto invalid;
   p=end;unsigned long channel=strtoul(p,&end,10);if(end==p || !isspace((unsigned char)*end) || (channel!=1 && channel!=2)) goto invalid;
   struct link *l=find_link((uint16_t)conn);
-  if(!l || (channel==1?!l->notify1:!l->notify2)) {ESP_LOGW(TAG,"SEND_REQUIRES_SUBSCRIPTION");return;}
+  if(!l || (channel==1?!l->ch1.subscribed:!l->notify2)) {ESP_LOGW(TAG,"SEND_REQUIRES_SUBSCRIPTION");return;}
   p=end;uint8_t bytes[244];size_t n=0;
   while(*p) {
    while(isspace((unsigned char)*p)) p++;
@@ -890,6 +952,9 @@ static void console_dispatch(const char *text) {
   queue_packet(l,channel==1?tx1_handle:tx2_handle,bytes,n);return;
  }
  if(!strcmp(text,"help") || !strcmp(text,"?")) {
+#if R1_G2_DIAG
+  ESP_LOGI(TAG,"G2 diagnostic: diag | diag on | diag off");
+#endif
   ESP_LOGI(TAG,"Commands: status | pm (power locks) | s d h m u j r | menu (type9) | event TYPE V0 V1 | select CONN | auto | send CONN CHANNEL HEX");return;
  }
 invalid:
@@ -907,7 +972,7 @@ static void tick(struct ble_npl_event *ev) {
  struct r1_battery b=r1_battery_get();
  if(b.valid && tx_count<=24 && (!battery_sent || b.percent!=battery_percent_sent || current-battery_sent_ms>=R1_BATTERY_NOTIFY_MS)) {
   for(unsigned i=0;i<3;i++) if(links[i].used) {
-   if(links[i].glasses && links[i].notify1) glasses_battery(&links[i]);
+   if(links[i].glasses && ch1_route(&links[i])!=R1_CH1_BLOCKED) glasses_battery(&links[i]);
    if(links[i].phone && links[i].encrypted && links[i].notify2 && !links[i].phone_auth_pending) status_notify(&links[i]);
   }
   battery_sent=true;battery_percent_sent=b.percent;battery_sent_ms=current;
@@ -915,7 +980,7 @@ static void tick(struct ble_npl_event *ev) {
  for(unsigned i=0;i<3;i++) if(links[i].used) {
   struct link *l=&links[i];
   if(l->rx.active && current-l->last_rx_ms>R1_REASSEMBLY_TIMEOUT_MS) {memset(&l->rx,0,sizeof(l->rx));ESP_LOGW(TAG,"RX_TIMEOUT conn=%u",l->handle);}
-  if(l->initial_state_pending && l->notify1) glasses_state(l);
+  if(l->initial_state_pending && ch1_route(l)!=R1_CH1_BLOCKED) glasses_state(l);
   if(l->phone_auth_pending && l->encrypted && l->notify2 && current>=l->auth_due_ms && tx_count<=30) {
    struct r1_model m={.module=1,.serial=notification_serial++,.command=0,.subcommand=8};
    const uint8_t ok=0;reply(l,&m,2,&ok,1);status_notify(l);l->phone_auth_pending=false;
@@ -926,13 +991,18 @@ static void tick(struct ble_npl_event *ev) {
  current=now_ms();
  if(tx_count) {
   struct tx_packet *t=&tx_queue[tx_head];struct link *l=find_link(t->conn);bool remove=false;
-  if(!l || l->generation!=t->generation || (t->attr==tx1_handle?!l->notify1:!l->notify2)) remove=true;
+  if(!l || l->generation!=t->generation ||
+     (t->attr==tx1_handle?ch1_route(l)==R1_CH1_BLOCKED:!l->notify2)) remove=true;
   else if(current-t->queued_ms>R1_TX_TIMEOUT_MS) {ESP_LOGW(TAG,"TX_TIMEOUT conn=%u len=%u mtu=%u",t->conn,t->len,ble_att_mtu(t->conn));remove=true;}
   else if(t->repeat && !physical_repeat_ready(t->source,(uint32_t)current)) { /* Keep repeat spacing at BLE handoff too. */ }
   else if(t->len>ble_att_mtu(t->conn)-3) { /* wait for MTU exchange until the deadline */ }
   else {
    struct os_mbuf *om=ble_hs_mbuf_from_flat(t->bytes,t->len);
    int rc=om?ble_gatts_notify_custom(t->conn,t->attr,om):BLE_HS_ENOMEM;
+   if(t->attr==tx1_handle && (R1_G2_DIAG || !r1_power_waiting() || rc || t->len==11))
+    ESP_LOGI(TAG,"G2_TX conn=%u ch1=%d route=%s opcode=%02x len=%u attempt=%u rc=%d",
+             t->conn,l->ch1.subscribed,route_name(ch1_route(l)),t->len>=3?t->bytes[2]:0,
+             t->len,(unsigned)t->retries+1,rc);
    if(!rc) {
     if(t->source && t->len==11 && (t->bytes[4]==4 || t->bytes[4]==5)) {
      if(t->source==R1_SOURCE_NAV) last_nav_sent_ms=(uint32_t)current;
@@ -978,7 +1048,8 @@ static void tick(struct ble_npl_event *ev) {
  uint32_t period=user_idle.waiting?R1_IDLE_HOST_POLL_MS:20;
  if(tx_count || uxQueueMessagesWaiting(input_queue)) period=20;
  for(unsigned i=0;i<3;i++) if(links[i].used &&
-     (links[i].rx.active || links[i].phone_auth_pending || links[i].initial_state_pending)) period=20;
+     (links[i].rx.active || links[i].phone_auth_pending ||
+      (links[i].initial_state_pending && ch1_route(&links[i])!=R1_CH1_BLOCKED))) period=20;
  ble_npl_callout_reset(&ticker,ble_npl_time_ms_to_ticks32(period));
 }
 static void on_sync(void) {
@@ -1053,6 +1124,9 @@ void app_main(void) {
  nimble_port_freertos_init(host_task);
  ESP_LOGI(TAG,"Unofficial R1 compatible remote; StopWatch gestures tested with G2 2.3.2.14");
  ESP_LOGI(TAG,"FIRMWARE_VERSION=%s; type help then Enter",R1_FIRMWARE_VERSION);
+#if R1_G2_DIAG
+ ESP_LOGW(TAG,"G2_DIAG enabled=1; G2 compatibility after matching 0x88 or 0x85; diag off to stop");
+#endif
  struct console_command command={0};size_t used=0;bool overflow=false;
  while(1) {
   uint8_t byte;
